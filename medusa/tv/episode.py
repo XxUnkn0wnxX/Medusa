@@ -80,7 +80,8 @@ from medusa.scene_numbering import (
     get_scene_absolute_numbering,
     get_scene_numbering,
 )
-from medusa.search.queue import FailedQueueItem
+from medusa.search import queue as search_queue
+from medusa.tv import series as tv_series
 from medusa.tv.base import Identifier, TV
 
 from six import itervalues, viewitems
@@ -1141,7 +1142,8 @@ class Episode(TV):
             data['statistics']['subtitleSearch']['last'] = self.subtitles_lastsearch
             data['statistics']['subtitleSearch']['count'] = self.subtitles_searchcount
             data['wantedQualities'] = self.wanted_quality
-            data['related'] = self.related_episodes
+            # Serialize related episodes; raw Episode instances break JSON/WebSocket dumps.
+            data['related'] = [ep.to_json(detailed=False) for ep in self.related_episodes]
 
             if self.file_size:
                 # Used by the test-rename vue component.
@@ -1204,13 +1206,14 @@ class Episode(TV):
         log.debug('{id}: Deleting episode from the database',
                   {'id': self.series.series_id})
         main_db_con = db.DBConnection()
-        main_db_con.action(
+        tv_series.commit_episode_changes(main_db_con, [(
             'DELETE FROM tv_episodes '
             'WHERE showid = ?'
+            ' AND indexer = ?'
             ' AND season = ?'
             ' AND episode = ?',
-            [self.series.series_id, self.season, self.episode]
-        )
+            [self.series.series_id, self.series.indexer, self.season, self.episode]
+        )], [self.series])
         raise EpisodeDeletedException()
 
     def get_sql(self):
@@ -1405,6 +1408,7 @@ class Episode(TV):
         # use a custom update/insert method to get the data into the DB
         main_db_con = db.DBConnection()
         main_db_con.upsert('tv_episodes', new_value_dict, control_value_dict)
+        self.series.invalidate_prev_airdate()
 
         # Push an update with the updated episode to any open Web UIs through the WebSocket
         ws.Message('episodeUpdated', self.to_json()).push()
@@ -2019,7 +2023,7 @@ class Episode(TV):
 
         if sql_l:
             main_db_con = db.DBConnection()
-            main_db_con.mass_action(sql_l)
+            tv_series.commit_episode_changes(main_db_con, sql_l, [self.series])
 
     def airdate_modify_stamp(self):
         """Make the modify date and time of a file reflect the series air date and time.
@@ -2165,6 +2169,7 @@ class Episode(TV):
         :type new_status: int
 
         :returns: The episodes update sql to be used in a mass action.
+            The caller must publish episodeUpdated after committing the batch.
         """
         with self.lock:
             if self.status == UNAIRED:
@@ -2189,7 +2194,7 @@ class Episode(TV):
                                 {'series': self.series.name, 'episode': self.slug})
                     return
                 else:
-                    cur_failed_queue_item = FailedQueueItem(self.series, [self])
+                    cur_failed_queue_item = search_queue.FailedQueueItem(self.series, [self])
                     app.forced_search_queue_scheduler.action.add_item(cur_failed_queue_item)
 
             if new_status == WANTED:
@@ -2205,8 +2210,6 @@ class Episode(TV):
                     self.manually_searched = False
 
             self.status = new_status
-            # Push an update with the updated episode to any open Web UIs through the WebSocket
-            ws.Message('episodeUpdated', self.to_json()).push()
 
             # Make sure to run the collected sql through a mass action.
             return self.get_sql()
