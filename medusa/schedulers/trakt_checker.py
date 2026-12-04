@@ -250,7 +250,7 @@ class TraktChecker(object):
 
         For episodes that have a media file (location)
         """
-        if not(app.TRAKT_SYNC and app.USE_TRAKT):
+        if not (app.TRAKT_SYNC and app.USE_TRAKT):
             return
 
         main_db_con = db.DBConnection()
@@ -365,6 +365,8 @@ class TraktChecker(object):
         for show_id in shows:
             episodes = []
             show_obj = Show.find_by_id(app.showList, show_id[0], show_id[1])
+            if show_obj is None:
+                continue
             for season, episode in shows[show_id]:
                 if not self._check_list(
                     indexer=show_obj.indexer, indexer_id=show_obj.series_id,
@@ -380,6 +382,9 @@ class TraktChecker(object):
                 episodes.append(show_obj.get_episode(season, episode))
             media_object_shows.append(create_episode_structure(show_obj, episodes))
 
+        if not media_object_shows:
+            return
+
         try:
             sync.remove_from_collection({'shows': media_object_shows})
             self._get_episode_watchlist()
@@ -390,7 +395,7 @@ class TraktChecker(object):
 
     def add_episode_watchlist(self):
         """Add episode to Tratk watchlist."""
-        if not(app.TRAKT_SYNC_WATCHLIST and app.USE_TRAKT):
+        if not (app.TRAKT_SYNC_WATCHLIST and app.USE_TRAKT):
             return
 
         main_db_con = db.DBConnection()
@@ -424,6 +429,8 @@ class TraktChecker(object):
         for show_id in shows:
             episodes = []
             show_obj = Show.find_by_id(app.showList, show_id[0], show_id[1])
+            if show_obj is None:
+                continue
             for season, episode in shows[show_id]:
                 if not self._check_list(
                     indexer=show_obj.indexer, indexer_id=show_obj.series_id,
@@ -438,6 +445,9 @@ class TraktChecker(object):
                 })
                 episodes.append(show_obj.get_episode(season, episode))
             media_object_shows.append(create_episode_structure(show_obj, episodes))
+
+        if not media_object_shows:
+            return
 
         try:
             sync.add_to_watchlist({'shows': media_object_shows})
@@ -685,7 +695,8 @@ class TraktChecker(object):
             if trakt_supported_indexer and getattr(trakt_show, trakt_supported_indexer) == medusa_show.indexerid:
                 return True
             # Try to match by imdb_id
-            if getattr(trakt_show, 'imdb') == ImdbIdentifier(medusa_show.imdb_id).imdb_id:
+            imdb_id = ImdbIdentifier(medusa_show.imdb_id).imdb_id
+            if imdb_id and getattr(trakt_show, 'imdb') == imdb_id:
                 return True
             return False
 
