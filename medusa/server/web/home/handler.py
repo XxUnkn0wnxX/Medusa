@@ -533,8 +533,10 @@ class Home(WebRoot):
         if text_type(pid) != text_type(app.PID):
             return self.redirect('/home/')
 
-        app.version_check_scheduler.action.check_for_new_version(force=True)
-        app.version_check_scheduler.action.check_for_new_news(force=True)
+        # The scheduler may already be installing the version it checked.
+        checker = CheckVersion()
+        checker.check_for_new_version(force=True)
+        checker.check_for_new_news(force=True)
 
         return self.redirect('/{page}/'.format(page=app.DEFAULT_PAGE))
 
@@ -556,9 +558,14 @@ class Home(WebRoot):
         }
 
     @staticmethod
-    def getDBcompare():
+    def getDBcompare(branch=None):
         checkversion = CheckVersion()  # @TODO: replace with settings var
-        db_status = checkversion.getDBcompare()
+        try:
+            db_status = checkversion.getDBcompare(branch=branch)
+        finally:
+            close = getattr(checkversion.updater, 'close', None)
+            if close:
+                close()
 
         if db_status == 'upgrade':
             logger.log(u'Checkout branch has a new DB version - Upgrade', logger.DEBUG)

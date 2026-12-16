@@ -491,16 +491,17 @@
                             <div class="col-xs-12 col-md-10">
                                 <fieldset class="component-group-list">
 
-                                    <config-template label-for="github_remote_branches" label="Branch version">
+                                    <config-template label-for="github_remote_branches" :label="system.releaseChannel ? 'Release channel' : 'Branch version'">
                                         <select id="github_remote_branches" name="github_remote_branches" v-model="selectedBranch" class="form-control input-sm margin-bottom-10 max-input350">
-                                            <option disabled value="">Please select a branch</option>
+                                            <option disabled value="">{{ system.releaseChannel ? 'Select a channel' : 'Please select a branch' }}</option>
                                             <option :value="option.value" v-for="option in githubRemoteBranchesOptions" :key="option.value">{{ option.text }}</option>
                                         </select>
                                         <input :disabled="!gitRemoteBranches.length > 0"
                                                class="btn-medusa btn-inline" type="button" id="branchCheckout"
-                                               value="Checkout Branch" @click="validateCheckoutBranch"
+                                               :value="system.releaseChannel ? 'Switch channel' : 'Checkout Branch'" @click="validateCheckoutBranch"
                                         >
                                         <span v-if="!gitRemoteBranches.length > 0" style="color:rgb(255, 0, 0);"><p>Error: No branches found.</p></span>
+                                        <p v-else-if="system.releaseChannel">Current channel is {{ system.releaseChannel }}. Switching requires a restart.</p>
                                         <p v-else>select branch to use (restart required)</p>
                                         <p v-if="checkoutBranchMessage">
                                             <state-switch state="loading" :theme="layout.themeName" />
@@ -817,6 +818,13 @@ export default {
                 getGitRemoteBranches();
             }
 
+            if (this.system.releaseChannel) {
+                return gitRemoteBranches.map(channel => ({
+                    text: channel === 'stable' ? 'Stable' : 'Nightly',
+                    value: channel
+                }));
+            }
+
             let filteredBranches = [];
 
             if (((username && password) || token) && general.developer) {
@@ -959,7 +967,10 @@ export default {
 
             try {
                 this.checkoutBranchMessage = 'Checking if the checkout requires a database upgrade / downgrade';
-                const result = await client.apiRoute.get('home/getDBcompare');
+                const result = await client.apiRoute.get('home/getDBcompare', {
+                    params: { branch: selectedBranch },
+                    timeout: 1200000
+                });
                 if (result.data.status === 'success') {
                     if (result.data.message === 'equal') {
                         // Checkout Branch
@@ -1006,7 +1017,7 @@ export default {
             const { client, selectedBranch } = this;
             this.checkoutBranchMessage = `Checking out branch ${selectedBranch}`;
 
-            await client.api.post('system/operation', { type: 'CHECKOUT_BRANCH', branch: selectedBranch }, { timeout: 120000 });
+            await client.api.post('system/operation', { type: 'CHECKOUT_BRANCH', branch: selectedBranch }, { timeout: 1200000 });
             this.checkoutBranchMessage = `Finished checking out branch ${selectedBranch}`;
 
             setTimeout(() => {

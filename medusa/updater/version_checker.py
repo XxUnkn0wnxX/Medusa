@@ -6,9 +6,10 @@ import datetime
 import logging
 import os
 import re
+import tempfile
+import threading
 import time
 from builtins import object
-from builtins import str
 from logging import DEBUG, WARNING
 
 from medusa import app, db, helpers, ui
@@ -16,11 +17,13 @@ from medusa.logger.adapters.style import BraceAdapter
 from medusa.session.core import MedusaSafeSession
 from medusa.updater.docker_updater import DockerUpdateManager
 from medusa.updater.github_updater import GitUpdateManager
+from medusa.updater.release_updater import ReleaseUpdateManager
 from medusa.updater.source_updater import SourceUpdateManager
 
 
 log = BraceAdapter(logging.getLogger(__name__))
 log.logger.addHandler(logging.NullHandler())
+_UPDATE_LOCK = threading.Lock()
 
 
 class CheckVersion(object):
@@ -54,20 +57,21 @@ class CheckVersion(object):
                 if app.AUTO_UPDATE:
                     log.info(u'New update found, starting auto-updater ...')
                     ui.notifications.message('New update found, starting auto-updater')
-                    if self.run_backup_if_safe():
-                        if self.update():
-                            log.info(u'Update was successful!')
-                            ui.notifications.message('Update was successful')
-                            app.events.put(app.events.SystemEvent.RESTART)
-                        else:
-                            log.info(u'Update failed!')
-                            ui.notifications.message('Update failed!')
+                    if self.update(automatic=True):
+                        log.info(u'Update was successful!')
+                        ui.notifications.message('Update was successful')
+                        app.events.put(app.events.SystemEvent.RESTART)
+                    else:
+                        log.info(u'Update failed!')
+                        ui.notifications.message('Update failed!')
 
             self.check_for_new_news(force)
 
         self.amActive = False
 
     def run_backup_if_safe(self):
+        if self.runs_in_docker():
+            return False
         return self.safe_to_update() is True and self._runbackup() is True
 
     def _runbackup(self):
@@ -79,7 +83,7 @@ class CheckVersion(object):
             if not os.path.isdir(backup_dir):
                 os.mkdir(backup_dir)
 
-            if self._keeplatestbackup(backup_dir) and self._backup(backup_dir):
+            if self._backup(backup_dir):
                 log.info(u'Config backup successful')
                 ui.notifications.message('Backup', 'Config backup successful')
                 return True
@@ -93,27 +97,17 @@ class CheckVersion(object):
             return False
 
     @staticmethod
-    def _keeplatestbackup(backup_dir=None):
-        if not backup_dir:
-            return False
-
-        import glob
-        files = glob.glob(os.path.join(backup_dir, '*.zip'))
-        if not files:
-            return True
-
-        now = time.time()
-        newest = files[0], now - os.path.getctime(files[0])
-        for f in files[1:]:
-            age = now - os.path.getctime(f)
-            if age < newest[1]:
-                newest = f, age
-        files.remove(newest[0])
-
-        for f in files:
-            os.remove(f)
-
-        return True
+    def _keeplatestbackup(backup_dir, current):
+        # Local timestamps in filenames can go backwards when daylight saving ends.
+        # Always keep the new archive and the most recently written previous one.
+        pattern = re.escape(app.BACKUP_FILENAME).replace(re.escape('{timestamp}'), r'\d{14}')
+        previous = []
+        with os.scandir(backup_dir) as entries:
+            for entry in entries:
+                if entry.name != current and re.fullmatch(pattern, entry.name) and entry.is_file(follow_symlinks=False):
+                    previous.append((entry.stat(follow_symlinks=False).st_mtime_ns, entry.path))
+        for _, path in sorted(previous)[:-1]:
+            os.remove(path)
 
     # TODO: Merge with backup in helpers
     @staticmethod
@@ -143,7 +137,13 @@ class CheckVersion(object):
                 for filename in files:
                     source.append(os.path.join(path, filename))
 
-        return helpers.backup_config_zip(source, target, app.DATA_DIR)
+        with tempfile.TemporaryDirectory(dir=backup_dir) as staging:
+            archive = os.path.join(staging, 'backup.zip')
+            if not helpers.backup_config_zip(source, archive, app.DATA_DIR):
+                return False
+            os.replace(archive, target)
+        CheckVersion._keeplatestbackup(backup_dir, os.path.basename(target))
+        return True
 
     def safe_to_update(self):
         """Verify if it's safe to update."""
@@ -201,40 +201,54 @@ class CheckVersion(object):
             log.debug(u'Auto update aborted')
             return False
 
-    def getDBcompare(self):
+    @staticmethod
+    def _database_range(source):
+        """Require one literal assignment for each database limit in main_db.py."""
+        bounds = {}
+        for key, value in re.findall(r'^(MIN|MAX)_DB_VERSION[ \t]*=([^#\r\n]*)', source, re.MULTILINE):
+            if key in bounds or not re.fullmatch(r'[0-9]+', value.strip()):
+                raise ValueError('Invalid database version limit: {0}'.format(key))
+            bounds[key] = int(value)
+        if len(bounds) != 2 or bounds['MIN'] > bounds['MAX']:
+            raise ValueError('Missing or inconsistent database version limits')
+        return bounds['MIN'], bounds['MAX']
+
+    def getDBcompare(self, branch=None):
         """
         Compare the current DB version with the new branch version.
 
         :return: 'upgrade', 'equal', or 'downgrade'
         """
         try:
-            self.updater.need_update()
-            cur_hash = str(self.updater.newest_commit_hash)
-            assert len(cur_hash) == 40, 'Commit hash wrong length: {length} hash: {hash}'.format(
-                length=len(cur_hash), hash=cur_hash)
-
-            check_url = 'http://rawcdn.githack.com/{org}/{repo}/{commit}/medusa/databases/main_db.py'.format(
-                org=app.GIT_ORG, repo=app.GIT_REPO, commit=cur_hash)
-            response = self.session.get(check_url)
-
-            # Get remote DB version
-            match_max_db = re.search(r'MAX_DB_VERSION\s*=\s*(?P<version>\d{2,3})', response.text)
-            new_branch_major_db_version = int(match_max_db.group('version')) if match_max_db else None
-
-            # Check local DB version
-            main_db_con = db.DBConnection()
-            cur_branch_major_db_version, cur_branch_minor_db_version = main_db_con.checkDBVersion()
-
-            if any([cur_branch_major_db_version is None, cur_branch_minor_db_version is None,
-                    new_branch_major_db_version is None]):
-                return 'Could not compare database versions, aborting'
-
-            if new_branch_major_db_version > cur_branch_major_db_version:
-                return 'upgrade'
-            elif new_branch_major_db_version == cur_branch_major_db_version:
-                return 'equal'
+            if branch is not None and not self.need_update(branch):
+                return 'Could not resolve the selected update'
+            if isinstance(self.updater, ReleaseUpdateManager):
+                if not self.updater.release:
+                    self.updater.need_update()
+                minimum, maximum = self.updater.database_range()
             else:
+                if not self.updater.newest_commit_hash:
+                    self.updater.need_update()
+                cur_hash = self.updater.newest_commit_hash
+                if not re.fullmatch('[0-9a-f]{40}', cur_hash or ''):
+                    return 'Could not resolve the update commit'
+
+                check_url = 'https://raw.githubusercontent.com/{org}/{repo}/{commit}/medusa/databases/main_db.py'.format(
+                    org=app.GIT_ORG, repo=app.GIT_REPO, commit=cur_hash)
+                response = self.session.get(check_url)
+                if not response or not response.ok:
+                    return 'Could not retrieve the database version'
+
+                minimum, maximum = self._database_range(response.text)
+
+            current, minor = db.DBConnection().checkDBVersion()
+            if current is None or minor is None:
+                return 'Could not compare database versions, aborting'
+            if current < minimum:
+                return 'The installed database is too old for this release'
+            if current > maximum:
                 return 'downgrade'
+            return 'equal' if current == maximum else 'upgrade'
         except Exception as e:
             return repr(e)
 
@@ -249,8 +263,10 @@ class CheckVersion(object):
         """
         if self.runs_in_docker():
             return DockerUpdateManager()
-        elif os.path.isdir(os.path.join(app.PROG_DIR, u'.git')):
+        elif os.path.exists(os.path.join(app.PROG_DIR, u'.git')):
             return GitUpdateManager()
+        elif os.path.isfile(os.path.join(app.PROG_DIR, 'release.json')):
+            return ReleaseUpdateManager()
 
         return SourceUpdateManager()
 
@@ -270,7 +286,7 @@ class CheckVersion(object):
         if not app.AUTO_UPDATE:
             log.info(u'Checking for updates using {0}', self.updater)
 
-        if not self.updater.need_update():
+        if not self.need_update():
             app.NEWEST_VERSION_STRING = None
 
             if force:
@@ -320,18 +336,44 @@ class CheckVersion(object):
 
         return news
 
-    def need_update(self):
+    def need_update(self, branch=None):
+        if branch is not None and isinstance(self.updater, GitUpdateManager):
+            return self.updater.prepare_checkout(branch)
+        if branch is not None and self.updater:
+            self.updater.branch = branch
+        elif isinstance(self.updater, SourceUpdateManager):
+            self.updater.branch = self.get_branch()
+        if isinstance(self.updater, ReleaseUpdateManager):
+            # A separate API request may have switched channels since startup.
+            return self.updater.need_update(follow_installed=branch is None)
         if self.updater:
             return self.updater.need_update()
 
-    def update(self):
-        if self.updater:
-            # update branch with current config branch value
-            self.updater.branch = app.BRANCH
+    def update(self, branch=None, automatic=False):
+        if self.runs_in_docker() or not self.updater:
+            return False
+        if not _UPDATE_LOCK.acquire(blocking=False):
+            log.warning('An update is already in progress')
+            return False
+        try:
+            # Package updates follow their installed channel unless the user
+            # explicitly requests a switch. Saved Git settings may be stale.
+            if branch is None and app.BRANCH and not isinstance(self.updater, ReleaseUpdateManager):
+                self.updater.branch = app.BRANCH
 
             # check for updates
-            if self.updater.need_update() and self.updater.can_update():
-                return self.updater.update()
+            if self.need_update(branch) and self.updater.can_update():
+                if automatic and isinstance(self.updater, GitUpdateManager) and not self.updater.safe_for_auto_update():
+                    log.warning('Skipping automatic Git update because the checkout is not clean or has local commits')
+                    return False
+                if self.run_backup_if_safe():
+                    if isinstance(self.updater, GitUpdateManager):
+                        return self.updater.update(automatic=automatic)
+                    return self.updater.update()
+        finally:
+            if isinstance(self.updater, ReleaseUpdateManager):
+                self.updater.close()
+            _UPDATE_LOCK.release()
 
         return False
 
@@ -341,6 +383,10 @@ class CheckVersion(object):
         return app.GIT_REMOTE_BRANCHES
 
     def get_branch(self):
+        if isinstance(self.updater, ReleaseUpdateManager):
+            return self.updater.installed_channel
+        if isinstance(self.updater, SourceUpdateManager) and not isinstance(self.updater, DockerUpdateManager):
+            return app.CUR_COMMIT_BRANCH or self.updater.branch
         if self.updater:
             return self.updater.branch
 
@@ -357,7 +403,7 @@ class CheckVersion(object):
 
         try:
             path = '/.dockerenv'
-            if os.path.isfile(path):
+            if os.path.isfile(path) or os.path.isfile('/run/.containerenv'):
                 app.RUNS_IN_DOCKER = True
                 return True
         except (EnvironmentError, OSError) as error:
