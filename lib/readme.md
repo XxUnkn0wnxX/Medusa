@@ -36,7 +36,7 @@ IMDbPie’s switch to GraphQL introduced a regression for Medusa. [IMDbPie 5.8.4
 **Prefer a missing network to a wrong attribution.** Check TV credits in the series premiere year and first country of origin. A later season can change networks, and even an original broadcast credit can name a syndicator.
 
 - Accept a single eligible company explicitly credited with the original broadcast on the series.
-- Otherwise require a single TV company on the series and the same IMDb company ID on S01E01. Give an explicit pilot credit priority over unmarked pilot credits.
+- Otherwise, require a single eligible broadcaster on the series. The broadcaster’s IMDb company ID must match the one on S01E01. Give an explicit pilot credit priority over unmarked pilot credits.
 - [IMDb treats unmarked TV stations as original broadcasters](https://help.imdb.com/article/contribution/submission-guides/distributors/GCHNREKPB84SNN33). Use that inference only to fill a blank. Skip competing companies, missing IDs and matches based on a name alone.
 
 New shows can have incomplete credits, and IMDb can change its labels or response structure. Recheck the rules and [network tests](../tests/indexers/test_imdb_api.py) when that happens. Keep the *Chernobyl* match, the deliberate misses and the [saved-network protections](../tests/test_series_imdb_metadata.py) covered.
