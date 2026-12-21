@@ -17,6 +17,9 @@ lib | **`future`** | 1.0.0 | **`medusa`** | **Custom**
 
 ### IMDbPie
 
+<details>
+<summary><strong>Medusa’s local changes and upgrade checks</strong></summary>
+
 Start with [IMDbPie 5.8.4](https://github.com/richardARPANET/imdb-pie/tree/2518fb6de2fd8d84d19eb535eb4fe682c49d15ee) when comparing the bundled client with upstream.
 Upstream moved metadata and charts to GraphQL. Medusa’s GraphQL requests include a client name and require no authentication.
 Medusa bundles the client and its dependencies. No separate installation is required.
@@ -58,3 +61,5 @@ When updating the bundle, check these local differences and their callers.
 For the next upgrade, compare `auth.py`, `imdbpie.py` and `graphql.py` with the new release. Keep `_broadcast_credit` and `_original_network` together in the indexer. Keep logging in Medusa. If query names, aliases or paths change, check `TitleCore`, `Chart`, `TitleCompanyCredits`, `TitleEpisodes` and the `conn` alias in the override. If upstream exposes field errors directly, adapt the override to that API and drop the local hook. Otherwise, preserve the call to `_report_partial_errors(query, variables, data, errors)` before returning partial data.
 
 Run `python -m pytest tests/test_imdb.py tests/indexers/test_imdb_api.py tests/test_series_imdb_metadata.py tests/test_imdb_metadata_persistence.py tests/test_generic_update_queue.py tests/test_episode_zero_cleanup.py` to verify these contracts.
+
+</details>
